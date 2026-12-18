@@ -1,0 +1,9 @@
+fr_schema: 1
+base: 504a86b30c25eaa853435cf16dcefb452c122f64
+heads:
+- b525331efe9df74a1fe3b266771713206da437ba
+formerly:
+  features:
+  - 2026-10-31--life--update-security-lifecycle
+  plans:
+    life-cluster-update-console: 2026-10-31--life--cluster-update-console
