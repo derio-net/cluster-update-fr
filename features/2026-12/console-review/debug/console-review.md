@@ -5,3 +5,8 @@
 ### 42edfe841d0d · discovery · Reproduction: ten console review findings
 
 Frank declares cluster-qualified selectors and nested smoke directories. Flat fixtures skipped both. Missing OS evidence verified, incomplete scans aged alarms, concurrent saves and retries shared unguarded resources, cached decisions ignored holds, branch writes assumed main, and reset or terminating pods reached unsafe lifecycle paths.
+
+<!-- fr:journal kind=discovery scope=debug id=8b9824e03b06 created=2026-12-29T09:28:16+00:00 -->
+### 8b9824e03b06 · discovery · Root cause: mismatched declarations and stale observations
+
+Policy and smoke ingestion dropped selector, cluster or revision information. Verification and alarm retirement treated missing evidence as success. Actions relied on snapshots rather than reservations or write-ahead state. A nil clock and hard-coded ref bypassed existing defaults.
