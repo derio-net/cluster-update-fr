@@ -15,3 +15,8 @@ Policy and smoke ingestion dropped selector, cluster or revision information. Ve
 ### 23aaeac7590d · discovery · Delivery boundary
 
 Devcontainer, automated checks and independent Opus review only. No cluster credentials, rollout, activation or release.
+
+<!-- fr:journal kind=repro scope=debug id=d76e3e056d69 created=2026-12-29T09:35:52+00:00 -->
+### d76e3e056d69 · repro · Reproduce with Frank declarations, degraded reads and overlapping actions
+
+Use frank@a49c566d app facts, policy and both smoke trees. Compare a Cilium patch and minor; evaluate ready nodes with no smoke or declarations. Drop application reads for three scans, overlap Save and RetryCI, hold an already-built item, set a non-main ref, reset the session ledger with no injected clock, and leave the pod present after DELETE.
