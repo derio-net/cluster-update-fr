@@ -1,0 +1,12 @@
+schema_version: 2
+run: 2026-12-console-review
+captures:
+- host: h-d6ca4880
+  harness: omp
+  mode: devcontainer
+  captured_at: '2026-12-29T09:42:11+00:00'
+  at:
+  - resolve:debug
+  sessions:
+  - session: 01a2c08b-fcdd-73de-a2df-b093833ab6e5
+    unavailable: reader failed

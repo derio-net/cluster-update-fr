@@ -1,0 +1,4 @@
+schema_version: 1
+none: Code-only fix. Automated regression checks and independent Opus review are the
+  pre-merge gates. No rollout or activation; a release and Frank validation require
+  separate approval.

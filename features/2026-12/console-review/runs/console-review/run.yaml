@@ -3,11 +3,13 @@ run: 2026-12-console-review
 workflow: fr-debugging@2
 branch: fix/console-review
 started: '2026-12-29T09:26:40+00:00'
-cursor: debug
+cursor: review
 steps:
   debug:
-    state: running
-    at: '2026-12-29T09:27:09+00:00'
+    state: done
+    at: '2026-12-29T09:42:10+00:00'
+    emitted:
+      debug: debug/console-review.md
     units:
       step/debug:
         attempts:
@@ -50,8 +52,14 @@ steps:
             predecessor: b085fed83ea1593e829f790934fe5c3546046cd924121688cdda0f110e457e99
             revision: 47fe20ff9cb959d0143a92abaa5833bc78644ad484041a859566963b189cd446
             transitions: []
+            receipt: ec20db6fb951324609c91b9b8b1575604b2577e5355e471d9d546d45d8a3d633
+            results: {}
           harness: omp
           session: 01a2c08b-fcdd-73de-a2df-b093833ab6e5
+          returned: '2026-12-29T09:42:10+00:00'
+          outcome: done
+        evidence:
+          followup: 85f9ba62fe8ba2e21b7c1d1f4ee36db46fe26779c58ff0bb24bd9a390047dbce
   review:
     state: pending
   deliver:
