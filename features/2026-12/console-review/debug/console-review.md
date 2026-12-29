@@ -25,3 +25,8 @@ Use frank@a49c566d app facts, policy and both smoke trees. Compare a Cilium patc
 ### 351829a74b87 · hypothesis · Stale or incomplete state drives each failing decision
 
 Trace the policy and evidence through Load, Build, verify and alarms; inspect lock coverage up to rename, retry dispatch, hold decision and UID cleanup. Compare reads and writes with the configured repository ref.
+
+<!-- fr:journal kind=root-cause scope=debug id=9ec1f9667a4d created=2026-12-29T09:36:06+00:00 -->
+### 9ec1f9667a4d · root-cause · The console acts without preserving the authoritative input
+
+Flat and unqualified parsing skipped real rules and smoke. OS and alarm gates accepted partial observations. Saves shared one temporary path, retries had no reservation, merges trusted cached holds, and writes ignored FrankRef. Cleanup deleted evidence before saving completion and the reset path skipped the default clock.
