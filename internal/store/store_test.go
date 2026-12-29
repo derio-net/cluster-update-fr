@@ -336,21 +336,32 @@ func TestReconcileKeepsTheSessionOfAFailedUpdate(t *testing.T) {
 }
 
 func TestConcurrentUse(t *testing.T) {
-	s, _ := open(t)
+	s, dir := open(t)
 	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			id := "u" + string(rune('a'+i))
 			s.Track(Update{ID: id, Title: id})
 			_ = s.Transition(id, Approved, "x", "", nil)
-			_ = s.Save()
+			if err := s.Save(); err != nil {
+				t.Errorf("save %s: %v", id, err)
+			}
 		}(i)
 	}
 	wg.Wait()
-	if len(s.Updates()) != 20 {
-		t.Errorf("updates = %d", len(s.Updates()))
+	s.Close()
+	reopened, err := Open(dir, func() time.Time { return t0 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for i := range 20 {
+		id := "u" + string(rune('a'+i))
+		if u, ok := reopened.Get(id); !ok || u.State != Approved {
+			t.Errorf("after restart %s = %+v", id, u)
+		}
 	}
 }
 

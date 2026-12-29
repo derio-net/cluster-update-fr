@@ -1,0 +1,17 @@
+# Relevant fields from derio-net/frank@a49c566d (scripts/life_policy.py --emit-facts).
+apps:
+  frank/authentik:
+    charts: [authentik]
+    images: ['docker.io/library/postgres:17.9-bookworm', 'ghcr.io/goauthentik/server:2026.2.1']
+    rollout: false
+    stateful: true
+  frank/homepage:
+    charts: []
+    images: ['ghcr.io/gethomepage/homepage:v1.12.1']
+    rollout: false
+    stateful: false
+  frank/cilium:
+    charts: [cilium]
+    images: []
+    rollout: false
+    stateful: false

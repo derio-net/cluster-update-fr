@@ -97,14 +97,15 @@ type App struct {
 	Now      func() time.Time
 	Log      *log.Logger
 
-	once     sync.Once
-	wireOnce sync.Once
-	outboxMu sync.Mutex // serialises outbox flushes (sends happen outside the store lock)
-	engine   *engine.Engine
-	guard    *trust.Guard
-	mu       sync.RWMutex
-	view     View
-	smoke    map[string]verify.SmokeResult
+	once          sync.Once
+	wireOnce      sync.Once
+	outboxMu      sync.Mutex // serialises outbox flushes (sends happen outside the store lock)
+	engine        *engine.Engine
+	guard         *trust.Guard
+	mu            sync.RWMutex
+	view          View
+	currentPolicy frankrepo.Policy // most recent scan, including the one in progress
+	smoke         map[string]verify.SmokeResult
 }
 
 // GuidedStep is an OS step shown under Guided upgrades.
@@ -200,7 +201,7 @@ func (a *App) eng(policy frankrepo.Policy) *engine.Engine {
 			}
 			f = guardedForge{GitHubAPI: a.GitHub, guard: a.guard}
 		}
-		a.engine = &engine.Engine{Forge: f, Ledger: a.Store, Now: a.now}
+		a.engine = &engine.Engine{Forge: f, Ledger: a.Store, Now: a.now, BaseBranch: a.Cfg.FrankRef}
 		if a.Diag != nil || a.GitHub != nil {
 			web := a.Cfg.GiteaURL
 			a.engine.Diagnose = func(ctx context.Context, pr forge.PR) cidiag.Diagnosis {
@@ -224,8 +225,11 @@ func (a *App) eng(policy frankrepo.Policy) *engine.Engine {
 			}
 		}
 	})
-	a.engine.Policy = policy
-	return a.engine
+	// Scans install local inventory and diff callbacks. Button clicks must
+	// not mutate that engine or replace the scan's merge-time CI policy.
+	e := *a.engine
+	e.Policy = policy
+	return &e
 }
 
 // wire connects the launcher's end hook once: whatever ends a session
@@ -290,12 +294,10 @@ func withWorkflowFiles(items []engine.Item, c *ciCache) []engine.Item {
 	return items
 }
 
-// enginePolicy is the policy of the current engine call (set by eng).
 func (a *App) enginePolicy() frankrepo.Policy {
-	if a.engine == nil {
-		return frankrepo.Policy{}
-	}
-	return a.engine.Policy
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.currentPolicy
 }
 
 type ciCache struct {
@@ -522,7 +524,7 @@ func (a *App) Cycle(ctx context.Context) View {
 		if reps, err := a.HopScan(ctx); err != nil {
 			fail("hop scan", err)
 		} else {
-			hop.Vulns, hopScanned = reps, true
+			hop.Vulns, hopScanned = reps, len(reps) > 0
 		}
 	}
 	omniRunning, omniErr := "", ""
@@ -555,6 +557,9 @@ func (a *App) Cycle(ctx context.Context) View {
 	if o := tracks.Sorted(rel.Omni); len(o) > 0 {
 		latest[inventory.KindOmni] = o[len(o)-1]
 	}
+	a.mu.Lock()
+	a.currentPolicy = decl.Policy
+	a.mu.Unlock()
 	e := a.eng(decl.Policy)
 	inv := inventory.Build(inventory.Input{Decl: decl, Frank: frank, Hop: hop, OmniRunning: omniRunning, OmniErr: omniErr,
 		Latest: latestFromPRs(prs, latest), SessionNamespace: a.Cfg.SessionNamespace})
@@ -634,7 +639,7 @@ func (a *App) Cycle(ctx context.Context) View {
 	if a.Launcher != nil {
 		for _, end := range a.Launcher.Tick(ctx) {
 			a.logf("session %s ended: %s", end.ID, end.Outcome)
-			a.sessionOutcome(end.ID, end.Outcome)
+			a.sessionOutcome(end.ID, truncateRunes(end.Outcome, 300))
 		}
 		v.Warnings = append(v.Warnings, a.sessionAlarms(ctx)...)
 		// Routine lifetime warnings are console-only (c1c-r19): only the hard
@@ -741,6 +746,10 @@ func (a *App) verify(ctx context.Context, decl *frankrepo.Declarations, frank, h
 			if u.Cluster == "hop" {
 				snap, cv = hop, decl.Hop
 			}
+			if why := a.osDeclared(ctx, cv, u, v); why != "" {
+				_ = a.Store.Edit(u.ID, func(x *store.Update) { x.Verification = why })
+				continue
+			}
 			out = verify.OS(cv, snap, a.clusterSmoke(ctx, decl, u.Cluster))
 		case inventory.KindOmni:
 			continue // operator runbook: tracked, not verified here
@@ -751,15 +760,9 @@ func (a *App) verify(ctx context.Context, decl *frankrepo.Declarations, frank, h
 			if u.Cluster == "hop" {
 				snap = hop
 			}
-			res := map[string]verify.SmokeResult{}
+			var res map[string]verify.SmokeResult
 			if u.State == store.Applied {
-				for _, app := range u.Apps {
-					if s, ok := decl.Smoke[app]; ok && a.Smoke != nil {
-						res[app] = a.Smoke(ctx, s)
-					} else {
-						res[app] = verify.SmokeResult{App: app}
-					}
-				}
+				res = a.workloadSmoke(ctx, decl, u)
 			}
 			if len(u.Apps) == 0 {
 				continue // batch / unattributed: shown as rolled out, unverified
@@ -807,30 +810,37 @@ func (a *App) verifyRevert(ctx context.Context, decl *frankrepo.Declarations, fr
 	var out verify.Outcome
 	switch u.Kind {
 	case inventory.KindTalos, inventory.KindKubernetes:
-		if why := a.osRevertDeclared(ctx, cv, u, v); why != "" {
+		if why := a.osDeclared(ctx, cv, u, v); why != "" {
 			out = verify.Outcome{To: verify.OutcomeWaiting, Reason: why}
 			break
 		}
 		out = verify.OS(cv, snap, a.clusterSmoke(ctx, decl, u.Cluster))
 	default:
-		apps := u.Apps
-		for _, m := range u.Members {
-			if mu, ok := a.Store.Get(m); ok {
-				apps = append(apps, mu.Apps...)
+		check := func(member store.Update) verify.Outcome {
+			if len(member.Apps) == 0 {
+				return verify.Outcome{To: verify.OutcomeWaiting, Reason: "no recorded applications for " + member.ID}
+			}
+			snapshot := frank
+			if member.Cluster == "hop" {
+				snapshot = hop
+			}
+			return verify.Workload(ctx, verify.WorkloadInput{Apps: member.Apps, MergeSHA: u.RevertSHA, Repo: a.Cfg.FrankRepo,
+				Snapshot: snapshot, Ancestry: a.Ancestry, Smoke: a.workloadSmoke(ctx, decl, member)})
+		}
+		if len(u.Members) == 0 {
+			out = check(u)
+		}
+		for _, id := range u.Members {
+			member, ok := a.Store.Get(id)
+			if !ok {
+				out = verify.Outcome{To: verify.OutcomeWaiting, Reason: "missing batch member " + id}
+				break
+			}
+			out = check(member)
+			if out.To != verify.OutcomeVerified {
+				break
 			}
 		}
-		if len(apps) == 0 {
-			return
-		}
-		res := map[string]verify.SmokeResult{}
-		for _, app := range apps {
-			if s, ok := decl.Smoke[app]; ok && a.Smoke != nil {
-				res[app] = a.Smoke(ctx, s)
-			} else {
-				res[app] = verify.SmokeResult{App: app}
-			}
-		}
-		out = verify.Workload(ctx, verify.WorkloadInput{Apps: apps, MergeSHA: u.RevertSHA, Repo: a.Cfg.FrankRepo, Snapshot: snap, Ancestry: a.Ancestry, Smoke: res})
 	}
 	if out.To == verify.OutcomeVerified {
 		_ = a.Store.Transition(u.ID, store.RolledBack, "verifier", fmt.Sprintf("revert PR #%d merged and verified", u.RevertPR), func(x *store.Update) {
@@ -841,12 +851,29 @@ func (a *App) verifyRevert(ctx context.Context, decl *frankrepo.Declarations, fr
 	_ = a.Store.Edit(u.ID, func(x *store.Update) { x.Verification = "revert merged, not yet verified: " + out.Reason })
 }
 
-// osRevertDeclared: an OS revert is checked against the declarations only
-// when they are trustworthy for it (sec2-8) — loaded without error, from a
-// known commit that contains the revert, with both versions declared, and
-// the reverted-to version no longer the one the update installed. Any doubt
-// returns a reason and the revert stays "not yet verified" (fail closed).
-func (a *App) osRevertDeclared(ctx context.Context, cv frankrepo.ClusterVersions, u store.Update, v *View) string {
+func (a *App) workloadSmoke(ctx context.Context, decl *frankrepo.Declarations, u store.Update) map[string]verify.SmokeResult {
+	res := make(map[string]verify.SmokeResult, len(u.Apps))
+	for _, app := range u.Apps {
+		if s, ok := decl.Smoke[u.Cluster+"/"+app]; ok && a.Smoke != nil {
+			res[app] = a.Smoke(ctx, s)
+		} else {
+			res[app] = verify.SmokeResult{App: app}
+		}
+	}
+	return res
+}
+
+// Verify against the exact declaration commit or a descendant, never a
+// pre-merge snapshot or a later step that superseded the intended version.
+func (a *App) osDeclared(ctx context.Context, cv frankrepo.ClusterVersions, u store.Update, v *View) string {
+	sha, version := u.MergeSHA, cv.Talos
+	if u.Kind == inventory.KindKubernetes {
+		version = cv.Kubernetes
+	}
+	if u.RevertSHA != "" {
+		sha = u.RevertSHA
+	}
+	same := strings.TrimPrefix(version, "v") == strings.TrimPrefix(u.To, "v")
 	switch {
 	case !v.declOK:
 		return "declarations did not load cleanly"
@@ -854,15 +881,20 @@ func (a *App) osRevertDeclared(ctx context.Context, cv frankrepo.ClusterVersions
 		return "declarations were not read at a known commit"
 	case cv.Talos == "" || cv.Kubernetes == "":
 		return "the cluster's versions are not declared"
-	case u.Kind == inventory.KindTalos && cv.Talos == u.To, u.Kind == inventory.KindKubernetes && cv.Kubernetes == u.To:
+	case sha == "" || u.To == "" || (u.Cluster != "frank" && u.Cluster != "hop"):
+		return "unknown OS step, cluster or merge commit"
+	case u.RevertSHA == "" && !same:
+		return "the declared version does not match the step target " + u.To
+	case u.RevertSHA != "" && same:
 		return "the declared version is still the reverted one (" + u.To + ")"
-	case a.Ancestry == nil:
-		return "cannot check that the declarations contain the revert"
 	}
-	if v.DeclRevision != u.RevertSHA {
-		ok, err := a.Ancestry.Contains(ctx, u.RevertSHA, v.DeclRevision)
+	if v.DeclRevision != sha {
+		if a.Ancestry == nil {
+			return "cannot check that the declarations contain the merge"
+		}
+		ok, err := a.Ancestry.Contains(ctx, sha, v.DeclRevision)
 		if err != nil || !ok {
-			return fmt.Sprintf("declarations at %.8s do not contain the revert %.8s yet", v.DeclRevision, u.RevertSHA)
+			return fmt.Sprintf("declarations at %.8s do not contain the merge %.8s yet", v.DeclRevision, sha)
 		}
 	}
 	return ""
@@ -905,6 +937,17 @@ func (a *App) clusterSmoke(ctx context.Context, decl *frankrepo.Declarations, cl
 	var out []verify.SmokeResult
 	if a.Smoke == nil {
 		return out
+	}
+	dir := frankrepo.SmokeDir + "/" + cluster
+	for p := range decl.Errors {
+		if p == dir || strings.HasPrefix(p, dir+"/") {
+			return nil
+		}
+	}
+	for _, p := range decl.Missing {
+		if strings.HasPrefix(p, dir+"/") {
+			return nil
+		}
 	}
 	names := make([]string, 0, len(decl.Smoke))
 	for n := range decl.Smoke {
@@ -967,9 +1010,12 @@ func (a *App) alarms(ctx context.Context, inv *inventory.Inventory, frank, hop *
 			findings = append(findings, alarm.Finding{Cluster: d.Cluster, Component: d.ID, Image: d.Name + ":" + d.Running, Vuln: vu})
 		}
 	}
+	complete := func(s *live.Snapshot) bool {
+		return s != nil && s.OK("applications") && s.OK("pods")
+	}
 	scanned := map[string]bool{
-		"frank": frank != nil && frank.OK("vulnerabilityreports"),
-		"hop":   hop != nil && hopScanned,
+		"frank": complete(frank) && frank.OK("vulnerabilityreports"),
+		"hop":   complete(hop) && hopScanned,
 	}
 	prev := map[string]alarm.Record{}
 	a.Store.GetBlob(blobAlarms, &prev)

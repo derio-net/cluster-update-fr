@@ -27,6 +27,21 @@ in derio-net/frank; deployment lives in frank (`apps/cluster-update-fr/`).
 
 ## Interface contract (derio-net/frank depends on these)
 
+The console reads Frank's version 1 `update-policy.yaml` and generated
+`scripts/tests/fixtures/life/app-facts.yaml`. Rules match `cluster/app`,
+`talos:cluster`, `kubernetes:cluster`, `omni`, an image or a chart. `update:`
+limits a rule to the listed update types. Invalid policy or missing facts
+block merging. Without a positive `merge_window`, automatic updates require
+approval instead.
+
+Smoke declarations live in `smoke/<cluster>/<app>.yaml`. An OS step needs
+both versions from a revision containing the merge, the intended target on
+every Ready node, and complete cluster smoke results with at least one
+runnable pass. Missing checks, private Hop endpoints and probes requiring
+credentials or cluster-specific requests leave verification pending. The
+console does not fetch application secrets or probe Hop services through
+Frank's local DNS.
+
 | What | Value |
 |---|---|
 | Image | `ghcr.io/derio-net/cluster-update-fr:<semver>` (published on `v*` tags; the release notes carry the pushed `@sha256:` digest — pin by digest) |
@@ -88,7 +103,7 @@ Every credential is optional; a missing one disables only what needs it.
 | `GITEA_URL`, `GITEA_REPO`, `GITEA_TOKEN_FILE` | Gitea mirror for CI diagnosis (`ci_source: gitea-statuses` only) |
 | `RENOVATE_BOT_LOGIN`, `CONSOLE_BOT_LOGIN`, `SESSION_BOT_LOGIN`, `TRUSTED_COMMITTERS` (default `web-flow`) | PR trust: only PRs by these bots are acted on (unset = none) |
 | `STATUS_CREATOR_LOGINS` | GitHub login(s) of the Gitea→GitHub status bridge; only their statuses count as CI (the console's own never do) — unset = nothing passes |
-| `FRANK_REF` (`main`) | the only base branch an update PR may target |
+| `FRANK_REF` (`main`) | the only base branch an update PR may target; batch and revert branches start there |
 | `AUTHENTIK_JWKS_URL`, `AUTHENTIK_ISSUER`, `AUTHENTIK_AUDIENCE`, `OPERATOR_GROUP` | JWT identity mode (preferred) |
 | `PROXY_SECRET_FILE`, `OPERATOR_GROUP` | proxy shared-secret identity mode (fallback) |
 | `FRANK_UPDATER_TELEGRAM_BOT_TOKEN`, `_CHAT_ID`, `_SECURITY_THREAD_ID` | the derio.net group's `#security` topic |

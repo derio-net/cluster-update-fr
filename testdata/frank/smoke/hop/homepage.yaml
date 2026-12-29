@@ -1,0 +1,9 @@
+app: homepage
+cluster: hop
+checks:
+  - kind: exec-probe
+    target: deployment/homepage
+    namespace: homepage
+    expect:
+      available: true
+    reason: Operator checks Hop availability

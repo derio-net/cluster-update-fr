@@ -8,11 +8,13 @@ package verify
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -24,9 +26,10 @@ import (
 
 // Check statuses.
 const (
-	CheckPassed  = "passed"
-	CheckFailed  = "failed"
-	CheckSkipped = "operator-run" // exec-probe: the console cannot run it
+	CheckPassed      = "passed"
+	CheckFailed      = "failed"
+	CheckSkipped     = "operator-run" // exec-probe: the console cannot run it
+	CheckUnavailable = "unavailable"  // required evidence cannot be collected here
 )
 
 // CheckResult is one smoke check's result.
@@ -46,10 +49,11 @@ func (r SmokeResult) Passed() bool {
 	ran := false
 	for _, c := range r.Checks {
 		switch c.Status {
-		case CheckFailed:
-			return false
 		case CheckPassed:
 			ran = true
+		case CheckSkipped:
+		default:
+			return false
 		}
 	}
 	return ran
@@ -117,13 +121,21 @@ func (r Runner) Run(ctx context.Context, s frankrepo.Smoke) SmokeResult {
 		name := c.Kind + " " + c.Target
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		var cr CheckResult
-		switch c.Kind {
-		case "http", "functional":
-			cr = r.http(cctx, c)
-		case "tcp":
-			cr = tcp(cctx, c)
-		case "exec-probe":
+		switch {
+		case c.Kind == "exec-probe":
 			cr = CheckResult{Status: CheckSkipped, Detail: "operator-run: " + c.Reason}
+		case s.Cluster == "hop" && (!c.Public || !strings.HasPrefix(c.Target, "https://") || strings.Contains(c.Target, ".svc.cluster.local")):
+			cr = CheckResult{Status: CheckUnavailable, Detail: "requires a Hop-local runner"}
+		case c.Auth != nil || c.Request != nil || strings.HasPrefix(c.Target, "k8s://"):
+			cr = CheckResult{Status: CheckUnavailable, Detail: "requires a privileged or application-specific probe"}
+		case c.Kind == "http" || c.Kind == "functional":
+			if len(c.Expect.Other) != 0 {
+				cr = CheckResult{Status: CheckUnavailable, Detail: "unsupported HTTP expectation"}
+			} else {
+				cr = r.http(cctx, c)
+			}
+		case c.Kind == "tcp":
+			cr = tcp(cctx, c)
 		default:
 			cr = CheckResult{Status: CheckFailed, Detail: "unknown check kind " + c.Kind}
 		}
@@ -143,22 +155,45 @@ func (r Runner) http(ctx context.Context, c frankrepo.Check) CheckResult {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	// A redirect is itself an assertion (Hop's Caddy probe), not a new
+	// target to follow with the console's network access.
+	probe := *client
+	probe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := probe.Do(req)
 	if err != nil {
 		return CheckResult{Status: CheckFailed, Detail: err.Error()}
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	want := c.Expect.Status
-	if want == 0 {
-		want = 200
+	if len(want) == 0 {
+		want = frankrepo.StatusCodes{http.StatusOK}
 	}
-	if resp.StatusCode != want {
-		snippet := strings.TrimSpace(string(body))
-		if len(snippet) > 120 {
-			snippet = snippet[:120]
+	if !slices.Contains(want, resp.StatusCode) {
+		return CheckResult{Status: CheckFailed, Detail: fmt.Sprintf("status %d, want %v", resp.StatusCode, want)}
+	}
+	for key, pattern := range c.Expect.Headers {
+		if ok, err := regexp.MatchString(pattern, resp.Header.Get(key)); err != nil || !ok {
+			return CheckResult{Status: CheckFailed, Detail: "header mismatch: " + key}
 		}
-		return CheckResult{Status: CheckFailed, Detail: fmt.Sprintf("status %d, want %d: %s", resp.StatusCode, want, snippet)}
+	}
+	var body []byte
+	if c.Expect.Body != "" || c.Expect.JSONMinKeys > 0 || c.Expect.JSONMinLength > 0 {
+		body, err = io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+		if err != nil || len(body) > 1<<20 {
+			return CheckResult{Status: CheckUnavailable, Detail: "response incomplete or exceeds 1 MiB"}
+		}
+	}
+	if c.Expect.JSONMinKeys > 0 {
+		var object map[string]json.RawMessage
+		if json.Unmarshal(body, &object) != nil || len(object) < c.Expect.JSONMinKeys {
+			return CheckResult{Status: CheckFailed, Detail: "too few JSON keys"}
+		}
+	}
+	if c.Expect.JSONMinLength > 0 {
+		var list []json.RawMessage
+		if json.Unmarshal(body, &list) != nil || len(list) < c.Expect.JSONMinLength {
+			return CheckResult{Status: CheckFailed, Detail: "too few JSON items"}
+		}
 	}
 	if c.Expect.Body != "" {
 		re, err := regexp.Compile(c.Expect.Body)
@@ -272,6 +307,11 @@ func Workload(ctx context.Context, in WorkloadInput) Outcome {
 			return Outcome{To: OutcomeFailed, Rollout: rollout, Reason: "failed at step smoke " + name + " — " + f}
 		}
 		if !r.Passed() {
+			for _, c := range r.Checks {
+				if c.Status == CheckUnavailable {
+					return Outcome{To: OutcomeApplied, Rollout: rollout, Reason: c.Name + ": " + c.Detail}
+				}
+			}
 			if probes := r.OperatorRunOnly(); len(probes) > 0 {
 				// Declared, but nothing the console can run: the applied
 				// revision + Healthy above IS the verification, and the
@@ -290,12 +330,15 @@ func Workload(ctx context.Context, in WorkloadInput) Outcome {
 // the cluster's smoke checks pass. Between merge and that point it reports
 // "declared, applying".
 func OS(decl frankrepo.ClusterVersions, snap *live.Snapshot, smoke []SmokeResult) Outcome {
+	if decl.Talos == "" || decl.Kubernetes == "" {
+		return Outcome{To: OutcomeWaiting, Reason: "both Talos and Kubernetes must be declared"}
+	}
 	if snap == nil || !snap.OK("nodes") || len(snap.Nodes) == 0 {
 		return Outcome{To: OutcomeWaiting, Display: "declared, applying", Reason: "nodes unreadable"}
 	}
 	var behind, unready []string
 	for _, n := range snap.Nodes {
-		if (decl.Talos != "" && n.Talos != decl.Talos) || (decl.Kubernetes != "" && n.Kubelet != decl.Kubernetes) {
+		if n.Talos != strings.TrimPrefix(decl.Talos, "v") || n.Kubelet != strings.TrimPrefix(decl.Kubernetes, "v") {
 			behind = append(behind, fmt.Sprintf("%s (talos %s, k8s %s)", n.Name, n.Talos, n.Kubelet))
 		}
 		if !n.Ready {
@@ -310,11 +353,28 @@ func OS(decl frankrepo.ClusterVersions, snap *live.Snapshot, smoke []SmokeResult
 		return Outcome{To: OutcomeWaiting, Display: "declared, applying", Reason: "nodes not Ready: " + strings.Join(unready, ", ")}
 	}
 	var summaries []string
+	ran, incomplete := false, false
 	for _, r := range smoke {
 		if f := r.FirstFailure(); f != "" {
 			return Outcome{To: OutcomeFailed, Reason: "failed at step smoke " + r.App + " — " + f}
 		}
+		if len(r.Checks) == 0 {
+			incomplete = true
+		}
+		for _, c := range r.Checks {
+			switch c.Status {
+			case CheckPassed:
+				ran = true
+			case CheckSkipped:
+				// An operator-only probe is not evidence of a pass.
+			default:
+				incomplete = true
+			}
+		}
 		summaries = append(summaries, r.Summary())
+	}
+	if !ran || incomplete {
+		return Outcome{To: OutcomeWaiting, Reason: "cluster smoke evidence incomplete or no runnable check passed"}
 	}
 	return Outcome{To: OutcomeVerified, Display: "verified", Rollout: fmt.Sprintf("%d nodes on talos %s / k8s %s", len(snap.Nodes), decl.Talos, decl.Kubernetes), Reason: strings.Join(summaries, "; ")}
 }

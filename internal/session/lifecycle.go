@@ -57,7 +57,10 @@ func (l *Launcher) step(id, token string, running bool, name string) error {
 	name = l.boundedScrub(l.Scrubber(id), name, "step name")
 	now := l.now()
 	err := l.update(func(m map[string]Record) error {
-		r := m[id]
+		r, ok := m[id]
+		if !ok || r.Finish != nil || r.TokenHash != rec.TokenHash {
+			return ErrNoSession
+		}
 		switch {
 		case running && r.StepRunning:
 			// A repeated start while a step already runs neither restarts
@@ -125,6 +128,18 @@ func (l *Launcher) Tick(ctx context.Context) []Ended {
 	now := l.now()
 	var ended []Ended
 	for _, r := range l.records() {
+		if r.Finish != nil {
+			// A terminating or absent pod is expected after /finish. Never
+			// replace its recorded outcome with a disappearance or timeout.
+			_, err := l.endLocked(ctx, r.ID, "", r.Finish.By, "")
+			if _, left := l.Get(r.ID); !left {
+				ended = append(ended, Ended{ID: r.ID, Outcome: r.Finish.Outcome})
+			}
+			if err != nil {
+				l.alarm(alarmKey(r.ID, "finish", r.PodUID, "incomplete"), "session "+r.ID+" cleanup: "+scrub.String(err.Error()))
+			}
+			continue
+		}
 		// The hard ceiling and the per-step cap end a session even mid-step:
 		// a steered agent reporting a step as running forever must not keep
 		// its credentials (c1s-r1). Checked before anything else, and they
@@ -350,7 +365,7 @@ func (l *Launcher) reconcileStranded(ctx context.Context, recs map[string]Record
 			if m.UID == "" || listed[m.UID] || accounted[m.Name] {
 				continue
 			}
-			s := Stranded{Pod: m.Name, UID: m.UID, RunID: m.Labels[LabelRunID], Found: l.Now()}
+			s := Stranded{Pod: m.Name, UID: m.UID, RunID: m.Labels[LabelRunID], Found: l.now()}
 			for _, n := range []string{m.Name + "-creds", m.Name + "-brief"} {
 				if uid := secretUID[n]; uid != "" {
 					if s.SecretUIDs == nil {
@@ -424,7 +439,7 @@ func (l *Launcher) RegisterCredentials() {
 }
 
 func (l *Launcher) endFor(ctx context.Context, r Record, outcome string) Ended {
-	_ = l.End(ctx, r.ID, outcome, "lifecycle", "")
+	_, _ = l.endLocked(ctx, r.ID, outcome, "lifecycle", "")
 	return Ended{ID: r.ID, Outcome: outcome}
 }
 
@@ -436,7 +451,7 @@ func (l *Launcher) endFor(ctx context.Context, r Record, outcome string) Ended {
 func (l *Launcher) endAlarm(ctx context.Context, r Record, kind, outcome string) Ended {
 	e := Ended{ID: r.ID, Outcome: outcome, Alarm: true}
 	state := "done"
-	if err := l.End(ctx, r.ID, outcome, "lifecycle", ""); err != nil {
+	if _, err := l.endLocked(ctx, r.ID, outcome, "lifecycle", ""); err != nil {
 		e.Outcome += " — CLEANUP INCOMPLETE: " + scrub.String(err.Error())
 		state = "incomplete"
 	}
@@ -453,14 +468,27 @@ func (l *Launcher) endAlarm(ctx context.Context, r Record, kind, outcome string)
 // End deletes the session's pod and Secrets, releases its lock, and keeps
 // the outcome and the scrubbed transcript in History. Idempotent.
 func (l *Launcher) End(ctx context.Context, id, outcome, by, transcript string) error {
-	_, err := l.EndScrubbed(ctx, id, outcome, by, transcript)
+	l.startMu.Lock()
+	defer l.startMu.Unlock()
+	if r, ok := l.Get(id); ok && r.Finish != nil {
+		return errors.New("session: cleanup still pending")
+	}
+	_, err := l.endLocked(ctx, id, outcome, by, transcript)
 	return err
 }
 
-// EndScrubbed is End, returning the outcome as it was stored — redacted
-// with the session's set under the time bound — so callers never carry the
-// raw session-supplied text any further (sec2-2).
-func (l *Launcher) EndScrubbed(ctx context.Context, id, outcome, by, transcript string) (string, error) {
+// Finish authenticates and records a session's result under the same lock
+// as Start and Tick. Only the redacted outcome goes back to the caller.
+func (l *Launcher) Finish(ctx context.Context, id, token, outcome, transcript string) (string, error) {
+	l.startMu.Lock()
+	defer l.startMu.Unlock()
+	if err := l.StepFinished(id, token); err != nil {
+		return "", err
+	}
+	return l.endLocked(ctx, id, outcome, "session", transcript)
+}
+
+func (l *Launcher) endLocked(ctx context.Context, id, outcome, by, transcript string) (string, error) {
 	if len(transcript) > l.transcriptMax() {
 		return "", fmt.Errorf("%w: %d bytes, limit %d", ErrTranscriptTooLarge, len(transcript), l.transcriptMax())
 	}
@@ -468,8 +496,33 @@ func (l *Launcher) EndScrubbed(ctx context.Context, id, outcome, by, transcript 
 		return "", fmt.Errorf("%w: outcome is %d bytes, limit %d", ErrFieldTooLarge, len(outcome), l.outcomeMax())
 	}
 	rec, ok := l.Get(id)
-	set := l.Scrubber(id)
-	outcome = l.boundedScrub(set, outcome, "outcome")
+	if rec.Finish != nil {
+		outcome, by = rec.Finish.Outcome, rec.Finish.By
+	} else {
+		set := l.Scrubber(id)
+		outcome = l.boundedScrub(set, outcome, "outcome")
+		if ok && transcript != "" {
+			clean := l.scrubTranscript(set, transcript)
+			if err := l.Store.Edit(id, func(u *store.Update) { u.Transcript = clean }); err != nil {
+				return "", err
+			}
+		}
+		if ok && by != "lifecycle" {
+			rec.Finish = &pendingFinish{Outcome: outcome, By: by}
+			if err := l.update(func(m map[string]Record) error {
+				m[id] = rec
+				return nil
+			}); err != nil {
+				return "", err
+			}
+		}
+	}
+	if rec.Finish != nil {
+		// The DELETE may take effect even if its response is lost.
+		if err := l.Store.Save(); err != nil {
+			return "", err
+		}
+	}
 	var cerr error
 	if ok {
 		cerr = l.cleanupRecord(ctx, rec)
@@ -486,14 +539,13 @@ func (l *Launcher) EndScrubbed(ctx context.Context, id, outcome, by, transcript 
 	// created for this session still exists (c1d-r1): the next cycle
 	// retries, and a second session cannot start on the same target.
 	if left := l.recordedLeft(ctx, rec); left != "" {
+		if by == "session" && cerr == nil {
+			return outcome, nil // accepted; Tick retries UID cleanup
+		}
 		return outcome, fmt.Errorf("session: %s still exists; the session stays recorded until it is gone", left)
 	}
 	Locks{Store: l.Store}.Release(rec.Target, id)
 	_ = l.update(func(m map[string]Record) error { delete(m, id); return nil })
-	if transcript != "" {
-		clean := l.scrubTranscript(set, transcript)
-		_ = l.Store.Edit(id, func(u *store.Update) { u.Transcript = clean })
-	}
 	l.Store.AddEvent(store.Event{At: l.now(), Update: id, Action: "session-ended", By: by, Reason: outcome})
 	l.mu.Lock()
 	delete(l.sets, id)

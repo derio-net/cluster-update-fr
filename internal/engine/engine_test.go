@@ -22,6 +22,7 @@ type fakeForge struct {
 	mergeSHAs   []string
 	mergeErr    error
 	branches    []string
+	bases       []string
 	branchMerge []string
 	conflict    map[string]bool
 	prs         []forge.PR
@@ -41,7 +42,8 @@ func (f *fakeForge) Merge(_ context.Context, n int, sha string) (string, error) 
 	f.mergeSHAs = append(f.mergeSHAs, sha)
 	return fmt.Sprintf("merge-%d", n), nil
 }
-func (f *fakeForge) CreateBranch(_ context.Context, b, _ string) error {
+func (f *fakeForge) CreateBranch(_ context.Context, b, base string) error {
+	f.bases = append(f.bases, base)
 	f.branches = append(f.branches, b)
 	return nil
 }
@@ -53,6 +55,7 @@ func (f *fakeForge) MergeBranch(_ context.Context, _, head, _ string) error {
 	return nil
 }
 func (f *fakeForge) CreatePR(_ context.Context, title, head, base, body string) (forge.PR, error) {
+	f.bases = append(f.bases, base)
 	pr := forge.PR{Number: 100 + len(f.prs), Title: title, HeadRef: head, Body: body, HeadSHA: "batchsha"}
 	f.prs = append(f.prs, pr)
 	return pr, nil
@@ -83,6 +86,7 @@ type memLedger struct {
 	holds    map[string]string
 	approved map[string]string
 	retries  map[string]int
+	reserved map[string]bool
 	events   []Event
 }
 
@@ -100,8 +104,19 @@ func (l *memLedger) SetHold(id string, held bool, by string) {
 func (l *memLedger) Approved(id string) (bool, string) { by, ok := l.approved[id]; return ok, by }
 func (l *memLedger) SetApproved(id, by string)         { l.approved[id] = by }
 func (l *memLedger) Retries(id string) int             { return l.retries[id] }
-func (l *memLedger) AddRetry(id string)                { l.retries[id]++ }
-func (l *memLedger) Record(e Event)                    { l.events = append(l.events, e) }
+func (l *memLedger) ReserveRetry(id string) bool {
+	if l.reserved[id] || l.retries[id] != 0 {
+		return false
+	}
+	if l.reserved == nil {
+		l.reserved = map[string]bool{}
+	}
+	l.reserved[id] = true
+	return true
+}
+func (l *memLedger) ReleaseRetry(id string) { delete(l.reserved, id) }
+func (l *memLedger) AddRetry(id string)     { l.retries[id]++ }
+func (l *memLedger) Record(e Event)         { l.events = append(l.events, e) }
 
 func (l *memLedger) actions() []string {
 	var out []string
@@ -211,6 +226,83 @@ func TestMergeNowNeedsPassingCI(t *testing.T) {
 	}
 }
 
+func TestFrankRenovatePolicyAndCountdown(t *testing.T) {
+	d, err := frankrepo.Load(context.Background(), frankrepo.FSSource{Root: "../../testdata/frank"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := t0.Add(48 * time.Hour)
+	f := &fakeForge{}
+	e := newEngine(f, newLedger(), &now, &inventory.Inventory{Deps: []inventory.Dependency{
+		{Cluster: "frank", Service: "cilium", Kind: "chart", Name: "cilium", Path: frankrepo.PathSession, PathReason: "CNI minors"},
+	}})
+	e.Policy = d.Policy
+	for _, name := range []string{"frank/talos", "hop/talos", "frank/kubernetes", "hop/kubernetes"} {
+		cluster, kind, _ := strings.Cut(name, "/")
+		it := build(e, []forge.PR{pr(7, name, "1.0.0", "1.0.1", t0)}, passed())[0]
+		if it.Cluster != cluster || it.Kind != kind || !it.NeedsSession() {
+			t.Errorf("%s: %+v", name, it)
+		}
+	}
+	p := pr(8, "cilium", "1.0.0", "1.0.1", t0)
+	if it := build(e, []forge.PR{p}, passed())[0]; it.Path != frankrepo.PathAutoMerge {
+		t.Fatalf("minor-only rule leaked onto patch: %+v", it)
+	}
+	e.Policy.MergeWindow = 0
+	items := build(e, []forge.PR{p}, passed())
+	if err := e.Tick(context.Background(), items); err != nil || len(f.merged) != 0 || items[0].State != StateBatch {
+		t.Fatalf("missing countdown: %+v, %v", items, err)
+	}
+}
+
+func TestHoldAfterScanBlocksEveryMergeRoute(t *testing.T) {
+	now := t0.Add(48 * time.Hour)
+	f, l := &fakeForge{}, newLedger()
+	e := newEngine(f, l, &now, emptyInv())
+	ctx := context.Background()
+	batch := forge.PR{Number: 3, HeadRef: BatchBranchPrefix + "x", Body: "- x (#2)", HeadSHA: "b"}
+	items := build(e, []forge.PR{pr(1, "a", "1.0.0", "1.0.1", t0), pr(2, "b", "1.0.0", "1.1.0", t0), batch}, passed())
+	l.SetApproved(BatchID(3), "operator")
+	for _, id := range []string{"pr-1", "pr-2"} {
+		l.SetHold(id, true, "operator")
+	}
+	if err := e.Tick(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	_, batchErr := e.ApproveBatch(ctx, items, []string{"pr-2"}, "operator")
+	for _, err := range []error{batchErr, e.ApproveNow(ctx, items, "pr-2", "operator"), e.MergeNow(ctx, items, "pr-1", "operator")} {
+		if !errors.Is(err, ErrHeld) {
+			t.Errorf("held action: %v", err)
+		}
+	}
+	if approved, _ := l.Approved("pr-2"); approved || len(f.merged) != 0 || len(f.branches) != 0 {
+		t.Fatal("stale snapshot allowed an approval, branch or merge")
+	}
+}
+
+func TestConfiguredBatchAndRevertBase(t *testing.T) {
+	now := t0
+	f := &fakeForge{}
+	e := newEngine(f, newLedger(), &now, emptyInv())
+	e.BaseBranch = "release/stable"
+	ctx := context.Background()
+	items := build(e, []forge.PR{pr(1, "a", "1.0.0", "1.1.0", t0)}, passed())
+	if _, err := e.ApproveBatch(ctx, items, []string{"pr-1"}, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.Revert(ctx, forge.PR{Number: 2, MergeCommitSHA: "abc"}, []string{"apps/x/values.yaml"}, "pr-2", "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.bases) != 4 {
+		t.Fatalf("branch and PR bases: %v", f.bases)
+	}
+	for _, base := range f.bases {
+		if base != e.BaseBranch {
+			t.Errorf("wrong branch or PR base %q", base)
+		}
+	}
+}
+
 func TestMovedHeadIsNotMergedBlind(t *testing.T) {
 	f, l := &fakeForge{mergeErr: &forge.Error{Status: 409, Message: "Head branch was modified"}}, newLedger()
 	now := t0.Add(48 * time.Hour)
@@ -230,6 +322,9 @@ func TestSecurityFirstAndApproveNow(t *testing.T) {
 		Vulns: []live.Vuln{{ID: "CVE-1", Severity: "CRITICAL", Fixed: "2.10.1"}},
 	}}}
 	e := newEngine(f, l, &now, inv)
+	rule := frankrepo.Rule{Path: frankrepo.PathBatchApprove}
+	rule.Match.App = "frank/caddy"
+	e.Policy.Rules = []frankrepo.Rule{rule}
 	prs := []forge.PR{
 		pr(1, "ghcr.io/gethomepage/homepage", "v1.4.0", "v1.5.0", t0),
 		pr(2, "caddy", "2.10.0", "2.10.1", t0),                          // fixes a running Critical
@@ -469,7 +564,7 @@ func TestBatchItemsWaitForTheButton(t *testing.T) {
 func TestRolloutsAppAlwaysSession(t *testing.T) {
 	f, l := &fakeForge{}, newLedger()
 	now := t0
-	inv := &inventory.Inventory{Deps: []inventory.Dependency{{Cluster: "frank", Service: "litellm", Kind: "image", Name: "ghcr.io/berriai/litellm", Path: frankrepo.PathSession}}}
+	inv := &inventory.Inventory{Deps: []inventory.Dependency{{Cluster: "frank", Service: "litellm", Kind: "image", Name: "ghcr.io/berriai/litellm", Rollout: true, Path: frankrepo.PathSession}}}
 	e := newEngine(f, l, &now, inv)
 	items := build(e, []forge.PR{pr(7, "ghcr.io/berriai/litellm", "v1.80.0", "v1.80.3", t0)}, passed())
 	if items[0].Path != frankrepo.PathSession || items[0].App != "litellm" {

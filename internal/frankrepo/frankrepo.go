@@ -8,15 +8,19 @@
 package frankrepo
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/derio-net/cluster-update-fr/internal/live"
 	"gopkg.in/yaml.v3"
 )
 
@@ -82,14 +86,47 @@ func (m *Matrix) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+// StatusCodes accepts Frank's scalar and list forms of expect.status.
+type StatusCodes []int
+
+func (codes *StatusCodes) UnmarshalYAML(n *yaml.Node) error {
+	var values []int
+	if n.Kind == yaml.ScalarNode {
+		var status int
+		if err := n.Decode(&status); err != nil {
+			return err
+		}
+		values = []int{status}
+	} else if err := n.Decode(&values); err != nil {
+		return err
+	}
+	if len(values) == 0 {
+		return errors.New("empty smoke status list")
+	}
+	for _, status := range values {
+		if status < 100 || status > 599 {
+			return fmt.Errorf("invalid smoke status %d", status)
+		}
+	}
+	*codes = values
+	return nil
+}
+
 // Check is one smoke check.
 type Check struct {
-	Kind   string `yaml:"kind"` // http | tcp | exec-probe | functional
-	Target string `yaml:"target"`
-	Reason string `yaml:"reason"`
-	Expect struct {
-		Status int    `yaml:"status"`
-		Body   string `yaml:"body"` // regular expression
+	Kind    string         `yaml:"kind"` // http | tcp | exec-probe | functional
+	Target  string         `yaml:"target"`
+	Reason  string         `yaml:"reason"`
+	Public  bool           `yaml:"public"`
+	Auth    map[string]any `yaml:"auth"`
+	Request map[string]any `yaml:"request"`
+	Expect  struct {
+		Status        StatusCodes       `yaml:"status"`
+		Headers       map[string]string `yaml:"headers"`
+		JSONMinKeys   int               `yaml:"json_min_keys"`
+		JSONMinLength int               `yaml:"json_min_length"`
+		Other         map[string]any    `yaml:",inline"`
+		Body          string            `yaml:"body"` // regular expression
 	} `yaml:"expect"`
 }
 
@@ -108,7 +145,7 @@ type Rule struct {
 		Chart string `yaml:"chart"`
 		Dep   string `yaml:"dep"`
 	} `yaml:"match"`
-	UpdateTypes []string `yaml:"update_types"`
+	UpdateTypes []string `yaml:"update"`
 	Path        string   `yaml:"path"`
 	Reason      string   `yaml:"reason"`
 }
@@ -134,7 +171,8 @@ type Policy struct {
 	// RequiredCIChecks are the (workflow path, check name) pairs that must
 	// ALL succeed on the head SHA (github-checks, p4-r2b); empty, or any
 	// entry not of that shape (e.g. a bare name) = nothing passes.
-	RequiredCIChecks []RequiredCheck `yaml:"required_ci_checks"`
+	RequiredCIChecks []RequiredCheck     `yaml:"required_ci_checks"`
+	owners           map[string][]string // dependency kind/name -> cluster/app keys
 }
 
 // RequiredCheck is one required GitHub Actions check: the check-run Name
@@ -183,55 +221,155 @@ type Dep struct {
 // Resolve returns the dependency's path and the reason (rule or default).
 // A dependency nothing covers is PathUnclassified, never a guess.
 func (p Policy) Resolve(d Dep) (string, string) {
-	for _, r := range p.Rules {
-		if !r.matches(d) {
-			continue
+	result, reason := p.Defaults[d.UpdateType], "default for "+d.UpdateType
+	if !ValidPath(result) {
+		result, reason = PathUnclassified, "no rule or default"
+	}
+	if d.Kind == "talos" || d.Kind == "kubernetes" || d.Kind == "omni" {
+		key := d.Kind
+		if d.Kind != "omni" {
+			key += ":" + d.Cluster
 		}
-		if ValidPath(r.Path) {
+		if r := p.first("dep", key, d.UpdateType); r != nil {
 			return r.Path, r.Reason
 		}
-		return PathUnclassified, "rule has invalid path " + strconv.Quote(r.Path)
+		return PathUnclassified, "no rule for " + key
 	}
-	if def, ok := p.Defaults[d.UpdateType]; ok && ValidPath(def) {
-		return def, "default for " + d.UpdateType
+
+	// Frank takes the first match per selector, then the strictest path
+	// across the dependency and every owner (including offline apps).
+	owners := p.owners[ownerKey(d.Kind, d.Name)]
+	explicit := p.first(d.Kind, d.Name, d.UpdateType)
+	have := false
+	consider := func(candidate, why string) {
+		if !have || rank(candidate) > rank(result) {
+			result, reason = candidate, why
+		}
+		have = true
 	}
-	return PathUnclassified, "no rule or default"
+	def, defReason := result, reason
+	owner := func(key string) {
+		if r := p.first("app", key, d.UpdateType); r != nil {
+			consider(r.Path, r.Reason)
+		} else {
+			consider(def, defReason)
+		}
+	}
+	for _, key := range owners {
+		owner(key)
+	}
+	if d.App != "" && d.Cluster != "" {
+		owner(d.Cluster + "/" + d.App)
+	}
+	if explicit != nil {
+		consider(explicit.Path, explicit.Reason)
+	}
+	if !have && p.owners != nil {
+		return PathUnclassified, "dependency not in application facts or inventory"
+	}
+	return result, reason
 }
 
-func (r Rule) matches(d Dep) bool {
-	m := r.Match
-	if m.App == "" && m.Image == "" && m.Chart == "" && m.Dep == "" {
-		return false
+func rank(p string) int {
+	return slices.Index([]string{PathAutoMerge, PathBatchApprove, PathSession, PathOperatorRunbook, PathUnclassified}, p)
+}
+
+func (p Policy) first(kind, value, update string) *Rule {
+	for i := range p.Rules {
+		r := &p.Rules[i]
+		var pattern string
+		switch kind {
+		case "image":
+			pattern = r.Match.Image
+		case "chart":
+			pattern = r.Match.Chart
+		case "dep":
+			pattern = r.Match.Dep
+		case "app":
+			pattern = r.Match.App
+		}
+		if pattern == "" || (r.UpdateTypes != nil && !slices.Contains(r.UpdateTypes, update)) {
+			continue
+		}
+		if ok, _ := path.Match(pattern, value); ok {
+			return r
+		}
 	}
-	if m.App != "" && !glob(m.App, d.App) {
-		return false
+	return nil
+}
+
+type appFacts struct {
+	Apps map[string]struct {
+		Images, Charts    []string
+		Stateful, Rollout bool
 	}
-	if m.Image != "" && (d.Kind != "image" || !glob(m.Image, d.Name)) {
-		return false
+}
+
+func ownerKey(kind, name string) string {
+	if kind == "image" {
+		name, _ = live.SplitImage(live.NormalizeImage(name))
 	}
-	if m.Chart != "" && (d.Kind != "chart" || !glob(m.Chart, d.Name)) {
-		return false
+	return kind + "/" + name
+}
+
+func (p *Policy) prepare(facts appFacts) error {
+	p.MergeWindow = parseDuration(p.MergeWindowRaw)
+	p.MinimumReleaseAge = parseDuration(p.ReleaseAgeRaw)
+	if p.Version != 1 || (p.MergeWindowRaw != "" && p.MergeWindow <= 0) {
+		return errors.New("unsupported policy version or invalid merge_window")
 	}
-	if m.Dep != "" && !glob(m.Dep, d.Kind) && !glob(m.Dep, d.Name) {
-		return false
+	for _, t := range []string{"patch", "minor", "major"} {
+		if !ValidPath(p.Defaults[t]) {
+			return fmt.Errorf("invalid default for %s", t)
+		}
 	}
-	if len(r.UpdateTypes) > 0 {
-		ok := false
-		for _, t := range r.UpdateTypes {
-			if t == d.UpdateType {
-				ok = true
+	for i, r := range p.Rules {
+		m := r.Match
+		keys := 0
+		for _, pat := range []string{m.App, m.Image, m.Chart, m.Dep} {
+			if pat != "" {
+				keys++
+				if _, err := path.Match(pat, ""); err != nil {
+					return fmt.Errorf("rule %d: %w", i, err)
+				}
 			}
 		}
-		if !ok {
-			return false
+		if keys != 1 || !ValidPath(r.Path) || (m.App != "" && !strings.Contains(m.App, "/")) ||
+			(m.Dep != "" && !slices.Contains([]string{"talos:frank", "talos:hop", "kubernetes:frank", "kubernetes:hop", "omni"}, m.Dep)) ||
+			(r.UpdateTypes != nil && len(r.UpdateTypes) == 0) {
+			return fmt.Errorf("invalid rule %d", i)
+		}
+		for _, t := range r.UpdateTypes {
+			if !ValidPath(p.Defaults[t]) {
+				return fmt.Errorf("rule %d: unsupported update %q", i, t)
+			}
 		}
 	}
-	return true
-}
-
-func glob(pattern, s string) bool {
-	ok, err := path.Match(pattern, s)
-	return err == nil && ok
+	if len(facts.Apps) == 0 {
+		return errors.New("application facts unavailable")
+	}
+	p.owners = make(map[string][]string)
+	for key, app := range facts.Apps {
+		cluster, name, _ := strings.Cut(key, "/")
+		if (cluster != "frank" && cluster != "hop") || name == "" || app.Images == nil || app.Charts == nil {
+			return fmt.Errorf("invalid application facts for %q", key)
+		}
+		if app.Stateful || app.Rollout {
+			r := p.first("app", key, "patch")
+			if r == nil || r.Path != PathSession || r.UpdateTypes != nil {
+				return fmt.Errorf("%s requires an unrestricted session rule", key)
+			}
+		}
+		for _, image := range app.Images {
+			k := ownerKey("image", image)
+			p.owners[k] = append(p.owners[k], key)
+		}
+		for _, chart := range app.Charts {
+			k := ownerKey("chart", chart)
+			p.owners[k] = append(p.owners[k], key)
+		}
+	}
+	return nil
 }
 
 // Declarations is everything loaded from the repo.
@@ -251,6 +389,7 @@ const (
 	HopVersionsPath   = "versions/hop.yaml"
 	MatrixPath        = "versions/support-matrix.yaml"
 	PolicyPath        = "update-policy.yaml"
+	FactsPath         = "scripts/tests/fixtures/life/app-facts.yaml"
 	SmokeDir          = "smoke"
 	OmniEnvPath       = "omni/omni/omni.env.template"
 )
@@ -274,16 +413,28 @@ func Load(ctx context.Context, src Source) (*Declarations, error) {
 			return
 		}
 		reachable = true
-		if err := yaml.Unmarshal(b, out); err != nil {
+		dec := yaml.NewDecoder(bytes.NewReader(b))
+		dec.KnownFields(p == PolicyPath)
+		if err := dec.Decode(out); err != nil {
 			d.Errors[p] = err.Error()
+		} else if err := dec.Decode(new(any)); err != io.EOF {
+			d.Errors[p] = "expected one YAML document"
 		}
 	}
 	read(FrankVersionsPath, &d.Frank)
 	read(HopVersionsPath, &d.Hop)
 	read(MatrixPath, &d.Matrix)
 	read(PolicyPath, &d.Policy)
-	d.Policy.MergeWindow = parseDuration(d.Policy.MergeWindowRaw)
-	d.Policy.MinimumReleaseAge = parseDuration(d.Policy.ReleaseAgeRaw)
+	var facts appFacts
+	read(FactsPath, &facts)
+	if d.Errors[PolicyPath] == "" {
+		if err := d.Policy.prepare(facts); err != nil {
+			d.Errors[PolicyPath] = err.Error()
+		}
+	}
+	if d.Errors[PolicyPath] != "" || d.Errors[FactsPath] != "" {
+		d.Policy = Policy{}
+	}
 
 	if b, err := src.Read(ctx, OmniEnvPath); err == nil {
 		reachable = true
@@ -297,24 +448,29 @@ func Load(ctx context.Context, src Source) (*Declarations, error) {
 		d.Errors[OmniEnvPath] = err.Error()
 	}
 
-	names, err := src.List(ctx, SmokeDir)
-	switch {
-	case errors.Is(err, ErrNotFound):
-		reachable = true
-		d.Missing = append(d.Missing, SmokeDir+"/")
-	case err != nil:
-		d.Errors[SmokeDir] = err.Error()
-	default:
-		reachable = true
-		for _, n := range names {
-			var s Smoke
-			read(SmokeDir+"/"+n, &s)
-			app := s.App
-			if app == "" {
-				app = strings.TrimSuffix(n, ".yaml")
-			}
-			if len(s.Checks) > 0 {
-				d.Smoke[app] = s
+	for _, cluster := range []string{"frank", "hop"} {
+		dir := SmokeDir + "/" + cluster
+		names, err := src.List(ctx, dir)
+		switch {
+		case errors.Is(err, ErrNotFound):
+			reachable = true
+			d.Missing = append(d.Missing, dir+"/")
+		case err != nil:
+			d.Errors[dir] = err.Error()
+		default:
+			reachable = true
+			for _, n := range names {
+				var s Smoke
+				file := dir + "/" + n
+				read(file, &s)
+				if d.Errors[file] != "" {
+					continue
+				}
+				if s.Cluster != cluster || s.App == "" || s.App+".yaml" != n || len(s.Checks) == 0 {
+					d.Errors[file] = "expected matching cluster, application and nonempty checks"
+					continue
+				}
+				d.Smoke[cluster+"/"+s.App] = s
 			}
 		}
 	}

@@ -288,7 +288,7 @@ func (a *App) plan(ctx context.Context, id, typ, cluster, app, title, rollback, 
 			a.Launcher.SessionTag(), session.TailscaleProxyURL, session.TailscaleHTTPProxyURL, session.TailscaleProxyURL)
 	}
 	fmt.Fprintf(&b, "## Pull requests: you open them, the operator merges them\n\n"+
-		"You never merge a PR (your token cannot push to `main`). Open each PR from a branch named `%s%s/<topic>`, "+
+		"You never merge a PR. Target `%s` from a branch named `%s%s/<topic>`, "+
 		"changing only files of this update. Create every commit THROUGH THE GITHUB API with the session App token — the contents API "+
 		"(`PUT /repos/{repo}/contents/{path}` with `branch`) or GraphQL `createCommitOnBranch` — so GitHub signs it (web-flow) and records "+
 		"the App as the pusher. A plain `git push` of a locally made commit is unsigned and the console refuses the PR. Then ask the console:\n\n"+
@@ -296,8 +296,8 @@ func (a *App) plan(ctx context.Context, id, typ, cluster, app, title, rollback, 
 		"  -H \"Authorization: Bearer $(cat \"$CREDENTIALS_DIR/session-step-token\")\" -d '{\"pr\": <number>}'\n```\n\n"+
 		"The console verifies the PR (author, branch, signatures, files) and shows a **Merge session PR** button to the operator; "+
 		"wait for the PR to be merged before you continue. A 422 answer names why the PR was refused — fix the PR, do not work around it.\n\n",
-		engine.SessionBranchPrefix, id)
-	b.WriteString("## Verification (R16)\n\nWorkloads: ArgoCD's `status.operationState.operation.sync.revision` must contain the merge commit (Synced alone never counts) and `smoke/<app>.yaml` must pass. OS steps: declare the version in `versions/<cluster>.yaml` FIRST — a PR on your session branch, request-merge, wait for the operator's merge — then apply, then every node on the declared version, all Ready, cluster smoke passing.\n\n")
+		a.Cfg.FrankRef, engine.SessionBranchPrefix, id)
+	b.WriteString("## Verification (R16)\n\nWorkloads: ArgoCD's `status.operationState.operation.sync.revision` must contain the merge commit (Synced alone never counts) and `smoke/<cluster>/<app>.yaml` must pass. OS steps: declare the version in `versions/<cluster>.yaml` FIRST — a PR on your session branch, request-merge, wait for the operator's merge — then apply, then every node on the declared version, all Ready, cluster smoke passing.\n\n")
 	if template != "" {
 		b.WriteString(template)
 	} else {
@@ -434,16 +434,7 @@ func (a *App) SessionFinished(ctx context.Context, id, token, outcome, transcrip
 	if a.Launcher == nil {
 		return ErrUnavailable
 	}
-	rec, ok := a.Launcher.Get(id)
-	if !ok {
-		return session.ErrNoSession
-	}
-	if err := a.Launcher.StepFinished(id, token); err != nil {
-		return err
-	}
-	// The launcher returns the outcome already redacted (sec2-2); only that
-	// form goes further, shortened on a rune boundary.
-	clean, err := a.Launcher.EndScrubbed(ctx, rec.ID, outcome, "session", transcript)
+	clean, err := a.Launcher.Finish(ctx, id, token, outcome, transcript)
 	if err == nil {
 		a.sessionOutcome(id, truncateRunes(clean, 300))
 	}

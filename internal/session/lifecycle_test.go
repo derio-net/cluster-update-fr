@@ -406,6 +406,7 @@ func TestStrandedSessionPodsAfterResetAlarmOnceThenEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The state is reset: the records are gone and the store warns.
+	l.Now = nil // production uses the default clock
 	_ = l.update(func(m map[string]Record) error { clear(m); return nil })
 	l.Store.Warning = "state file was unreadable; started empty"
 	ctx := context.Background()
@@ -628,6 +629,68 @@ func TestEndKeepsAScrubbedTranscript(t *testing.T) {
 	// Ending twice is harmless.
 	if err := l.End(context.Background(), "hop-os-1", "again", "derio", ""); err != nil {
 		t.Errorf("second end: %v", err)
+	}
+}
+
+type terminatingPod struct{ *fakeKube }
+
+func (k terminatingPod) DeleteUID(ctx context.Context, ns, res, name, uid string) error {
+	if res == "pods" {
+		return nil // accepted, still terminating
+	}
+	return k.fakeKube.DeleteUID(ctx, ns, res, name, uid)
+}
+
+func TestFinishSurvivesAsynchronousDeletionAndRestart(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(0, 0)
+	k := newFake()
+	l := launcher(t, k, &now)
+	dir := t.TempDir()
+	st, err := store.Open(dir, l.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Store = st
+	const id = "pr-14"
+	start(t, l, id, TypeChartMajor)
+	st.Track(store.Update{ID: id})
+	token := l.StepToken(id)
+	l.Kube = terminatingPod{k}
+	if _, err := l.Finish(ctx, id, token, "completed "+token, "finished work "+token); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Authorize(id, token); err == nil {
+		t.Fatal("accepted a token after finish")
+	}
+	st.Close()
+	reopened, err := store.Open(dir, l.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	l = launcher(t, k, &now)
+	l.Store, l.Kube = reopened, terminatingPod{k}
+	u, _ := reopened.Get(id)
+	r, ok := l.Get(id)
+	if !ok || r.Finish == nil || !strings.Contains(u.Transcript, "finished work") || strings.Contains(u.Transcript+r.Finish.Outcome, token) {
+		t.Fatal("scrubbed completion not durable before pod deletion")
+	}
+	locks := Locks{Store: reopened}
+	if ends := l.Tick(ctx); len(ends) != 0 || locks.Holder(r.Target) != id {
+		t.Fatal("released target while the pod was terminating")
+	}
+	delete(k.objects, "pods/"+r.Pod)
+	ends := l.Tick(ctx)
+	if len(ends) != 1 || !strings.HasPrefix(ends[0].Outcome, "completed") || locks.Holder(r.Target) != "" {
+		t.Fatalf("completion after delete = %+v", ends)
+	}
+	if again := l.Tick(ctx); len(again) != 0 {
+		t.Fatalf("duplicate completion: %+v", again)
+	}
+	h := reopened.History(id)
+	if len(h) == 0 || h[0].Action != "session-ended" || h[0].Reason != ends[0].Outcome {
+		t.Fatalf("history = %+v", h)
 	}
 }
 

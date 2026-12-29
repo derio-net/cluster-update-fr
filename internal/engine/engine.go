@@ -83,6 +83,8 @@ type Ledger interface {
 	// Retries counts CI retries per UPDATE, never per head SHA: the retry
 	// (a Renovate rebase) moves the head, and must not reset the budget.
 	Retries(id string) int
+	ReserveRetry(id string) bool
+	ReleaseRetry(id string)
 	AddRetry(id string)
 	Record(e Event)
 }
@@ -146,11 +148,12 @@ func (it Item) NeedsSession() bool { return !it.OperatorMerge() && it.Path == fr
 
 // Engine merges.
 type Engine struct {
-	Forge     Forge
-	Ledger    Ledger
-	Policy    frankrepo.Policy
-	Now       func() time.Time
-	Inventory func() *inventory.Inventory
+	Forge      Forge
+	Ledger     Ledger
+	Policy     frankrepo.Policy
+	BaseBranch string
+	Now        func() time.Time
+	Inventory  func() *inventory.Inventory
 	// Diagnose and Act perform CI diagnosis and one recovery action
 	// (cidiag.Diagnose / cidiag.Recover bound to the forges).
 	Diagnose func(ctx context.Context, pr forge.PR) cidiag.Diagnosis
@@ -266,6 +269,9 @@ func (e *Engine) Build(prs []forge.PR, verdict func(forge.PR) (cidiag.Verdict, s
 			it.Path, it.PathReason = frankrepo.PathUnclassified, "no parsable update in the PR"
 			it.Name = p.Title
 		}
+		if it.Path == frankrepo.PathAutoMerge && (e.Policy.MergeWindow <= 0 || p.CreatedAt.IsZero()) {
+			it.Path, it.PathReason = frankrepo.PathBatchApprove, "no reliable merge countdown; approval required"
+		}
 		it.MergeAt = p.CreatedAt.Add(e.Policy.MergeWindow)
 		it.CI, it.CIDetail = verdict(p)
 		it.Rollback = Rollback(it)
@@ -310,35 +316,40 @@ func (e *Engine) classify(inv *inventory.Inventory, d renovate.Dep) (path, reaso
 		kind = "chart"
 	}
 	switch strings.ToLower(d.Name) {
+	case "frank/talos", "hop/talos", "frank/kubernetes", "hop/kubernetes":
+		cluster, kind, _ = strings.Cut(strings.ToLower(d.Name), "/")
 	case "siderolabs/talos", "talos":
 		kind = inventory.KindTalos
 	case "kubernetes/kubernetes", "kubernetes":
 		kind = inventory.KindKubernetes
 	case "siderolabs/omni", "omni":
-		kind = inventory.KindOmni
+		return frankrepo.PathOperatorRunbook, "Omni is upgraded by the operator", inventory.KindOmni, "omni", "omni", false, nil
 	}
-	var matched []inventory.Dependency
+	if kind == inventory.KindTalos || kind == inventory.KindKubernetes {
+		path, reason = e.Policy.Resolve(frankrepo.Dep{Kind: kind, Cluster: cluster, UpdateType: d.UpdateType})
+		return path, reason, kind, cluster, "os", false, nil
+	}
 	if inv != nil {
-		for _, dep := range inv.Deps {
-			if dep.Name == d.Name || dep.Name == norm || (dep.Kind == kind && (kind == inventory.KindTalos || kind == inventory.KindKubernetes || kind == inventory.KindOmni)) {
-				matched = append(matched, dep)
+		for _, m := range inv.Deps {
+			if m.Name != d.Name && m.Name != norm {
+				continue
 			}
+			// Inventory may show a different update type. Resolve this PR's
+			// actual diff against each owner, not the display path.
+			p, why := e.Policy.Resolve(frankrepo.Dep{Cluster: m.Cluster, App: m.Service, Kind: m.Kind, Name: d.Name, UpdateType: d.UpdateType})
+			if m.Rollout {
+				p, why = frankrepo.PathSession, "Argo Rollouts app"
+			}
+			if path == "" || pathRank[p] > pathRank[path] {
+				path, reason, kind, cluster, app = p, why, m.Kind, m.Cluster, m.Service
+			}
+			stateful = stateful || strings.Contains(strings.ToLower(why), "stateful")
+			vulns = append(vulns, m.Vulns...)
 		}
 	}
-	if len(matched) > 0 {
-		kind, cluster, app = matched[0].Kind, matched[0].Cluster, matched[0].Service
-	}
-	path, reason = e.Policy.Resolve(frankrepo.Dep{Cluster: cluster, App: app, Kind: kind, Name: d.Name, UpdateType: d.UpdateType})
-	for _, m := range matched {
-		vulns = append(vulns, m.Vulns...)
-		// A non-default rule on the running dependency (stateful, Rollouts,
-		// OS, Omni) is about the dependency, not the update type: it wins.
-		if !strings.HasPrefix(m.PathReason, "default for") && pathRank[m.Path] > pathRank[path] {
-			path, reason = m.Path, m.PathReason
-		}
-		if strings.Contains(strings.ToLower(m.PathReason), "stateful") {
-			stateful = true
-		}
+	if path == "" {
+		path, reason = e.Policy.Resolve(frankrepo.Dep{Kind: kind, Name: d.Name, UpdateType: d.UpdateType})
+		stateful = strings.Contains(strings.ToLower(reason), "stateful")
 	}
 	return
 }
@@ -347,8 +358,7 @@ func (e *Engine) state(it Item, now time.Time) string {
 	if it.OperatorMerge() {
 		return StateWorkflowChange
 	}
-	if held, by := e.Ledger.Hold(it.ID); held {
-		_ = by
+	if e.held(it) {
 		return StateHeld
 	}
 	ciBad := it.CI == cidiag.Failed || it.CI == cidiag.Missing
@@ -391,7 +401,24 @@ func (e *Engine) record(it Item, action, by, sha, detail string) {
 	e.Ledger.Record(Event{At: e.Now(), Item: it.ID, Action: action, By: by, PR: it.PR.Number, SHA: sha, Detail: detail})
 }
 
+func (e *Engine) held(it Item) bool {
+	if held, _ := e.Ledger.Hold(it.ID); held {
+		return true
+	}
+	if it.Batch {
+		for _, n := range BatchMembers(it.PR.Body) {
+			if held, _ := e.Ledger.Hold(ItemID(n)); held {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *Engine) merge(ctx context.Context, it Item, by string) error {
+	if e.held(it) {
+		return ErrHeld
+	}
 	sha, err := e.Forge.Merge(ctx, it.PR.Number, it.PR.HeadSHA)
 	if err != nil {
 		e.record(it, "merge-refused", by, "", err.Error())
@@ -406,7 +433,7 @@ func (e *Engine) merge(ctx context.Context, it Item, by string) error {
 func (e *Engine) Tick(ctx context.Context, items []Item) error {
 	var first error
 	for _, it := range items {
-		if it.State == StateHeld || it.OperatorMerge() || it.Path == frankrepo.PathSession || it.Path == frankrepo.PathOperatorRunbook || it.Path == frankrepo.PathUnclassified {
+		if it.State == StateHeld || it.OperatorMerge() || it.Path == frankrepo.PathSession || it.Path == frankrepo.PathOperatorRunbook || it.Path == frankrepo.PathUnclassified || e.held(it) {
 			continue
 		}
 		approved, by := e.Ledger.Approved(it.ID)
@@ -448,6 +475,10 @@ func (e *Engine) autoRetry(ctx context.Context, it Item) {
 }
 
 func (e *Engine) retry(ctx context.Context, it Item, d cidiag.Diagnosis, by string) error {
+	if !e.Ledger.ReserveRetry(it.ID) {
+		return ErrRetryExhausted
+	}
+	defer e.Ledger.ReleaseRetry(it.ID)
 	a, err := e.Act(ctx, it.PR, d)
 	if err != nil {
 		e.record(it, "ci-retry-failed", by, it.PR.HeadSHA, string(d.Cause)+": "+err.Error())
@@ -519,9 +550,12 @@ func (e *Engine) ApproveNow(ctx context.Context, items []Item, id, by string) er
 	if !it.CanApproveNow() {
 		return ErrWrongPath
 	}
+	if it.State == StateHeld || e.held(*it) {
+		return ErrHeld
+	}
 	e.Ledger.SetApproved(it.ID, by)
 	e.record(*it, "approved", by, "", "")
-	if it.CI == cidiag.Passed && it.State != StateHeld {
+	if it.CI == cidiag.Passed {
 		return e.merge(ctx, *it, by)
 	}
 	return nil
@@ -562,13 +596,16 @@ func (e *Engine) ApproveBatch(ctx context.Context, items []Item, ids []string, b
 		if it.OperatorMerge() {
 			return BatchResult{}, fmt.Errorf("%w: %s", ErrOperatorMerge, id)
 		}
+		if it.State == StateHeld || e.held(*it) {
+			return BatchResult{}, fmt.Errorf("%w: %s", ErrHeld, id)
+		}
 		sel = append(sel, *it)
 	}
 	if len(sel) == 0 {
 		return BatchResult{}, errors.New("engine: empty batch")
 	}
 	branch := BatchBranchPrefix + e.Now().UTC().Format("20060102-150405")
-	if err := e.Forge.CreateBranch(ctx, branch, "main"); err != nil {
+	if err := e.Forge.CreateBranch(ctx, branch, e.base()); err != nil {
 		return BatchResult{}, err
 	}
 	var res BatchResult
@@ -596,7 +633,7 @@ func (e *Engine) ApproveBatch(ctx context.Context, items []Item, ids []string, b
 	if len(res.Skipped) > 0 {
 		body += "\nLeft out (conflicted with the batch): " + strings.Join(res.Skipped, ", ") + "\n"
 	}
-	pr, err := e.Forge.CreatePR(ctx, fmt.Sprintf("Batch update (%d): %s", len(res.Included), strings.Join(res.Included, ", ")), branch, "main", body)
+	pr, err := e.Forge.CreatePR(ctx, fmt.Sprintf("Batch update (%d): %s", len(res.Included), strings.Join(res.Included, ", ")), branch, e.base(), body)
 	if err != nil {
 		return res, err
 	}
@@ -610,8 +647,15 @@ func (e *Engine) ApproveBatch(ctx context.Context, items []Item, ids []string, b
 	return res, nil
 }
 
+func (e *Engine) base() string {
+	if e.BaseBranch != "" {
+		return e.BaseBranch
+	}
+	return "main"
+}
+
 // Revert opens the one-click revert PR for a merged PR, as the console's
-// own PR (c1c-r12): a branch cluster-update/revert-<n>-<time> from main on
+// own PR (c1c-r12): a branch from the configured base on
 // which every file the reverted PR changed is restored to the merge
 // commit's parent. The console merges it later on the operator's click
 // (after the same trust check); opening it changes no update state — an
@@ -625,7 +669,7 @@ func (e *Engine) Revert(ctx context.Context, merged forge.PR, files []string, id
 		return 0, "", err
 	}
 	branch := fmt.Sprintf("%s%d-%s", RevertBranchPrefix, merged.Number, e.Now().UTC().Format("20060102-150405"))
-	if err := e.Forge.CreateBranch(ctx, branch, "main"); err != nil {
+	if err := e.Forge.CreateBranch(ctx, branch, e.base()); err != nil {
 		return 0, "", err
 	}
 	msg := fmt.Sprintf("Revert #%d: %s", merged.Number, merged.Title)
@@ -634,7 +678,7 @@ func (e *Engine) Revert(ctx context.Context, merged forge.PR, files []string, id
 		_ = e.Forge.DeleteBranch(ctx, branch)
 		return 0, "", err
 	}
-	pr, err := e.Forge.CreatePR(ctx, "Revert: "+merged.Title, branch, "main",
+	pr, err := e.Forge.CreatePR(ctx, "Revert: "+merged.Title, branch, e.base(),
 		fmt.Sprintf("Reverts #%d (merge %.12s) from the update console (%s): restores %s to %.12s.\n", merged.Number, merged.MergeCommitSHA, by, strings.Join(files, ", "), parent))
 	if err != nil {
 		return 0, "", err

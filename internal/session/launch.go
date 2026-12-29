@@ -157,7 +157,14 @@ type Record struct {
 	VerifyUnknown int `json:"verify_unknown,omitempty"`
 	// MergeWaiting: a trusted merge request waits for the operator; the
 	// idle clock is paused (the ceiling and max lifetime still bound it).
-	MergeWaiting bool `json:"merge_waiting,omitempty"`
+	MergeWaiting bool           `json:"merge_waiting,omitempty"`
+	Finish       *pendingFinish `json:"finish,omitempty"`
+}
+
+// The transcript is already scrubbed and stored on the update.
+type pendingFinish struct {
+	Outcome string `json:"outcome"`
+	By      string `json:"by"`
 }
 
 // Ended reports a session the lifecycle ended. Alarm marks a forced end (hard
@@ -309,6 +316,9 @@ func (l *Launcher) Start(ctx context.Context, req Request) (Record, bool, error)
 	// observe the previous one's records and objects.
 	l.startMu.Lock()
 	defer l.startMu.Unlock()
+	if r, ok := l.Get(req.UpgradeID); ok && r.Finish != nil {
+		return Record{}, false, errors.New("session: cleanup still pending")
+	}
 	target := Target(req.Type, req.Cluster, req.App)
 	locks := Locks{Store: l.Store}
 	if err := locks.Acquire(target, req.UpgradeID); err != nil {
@@ -945,6 +955,9 @@ func (l *Launcher) StepToken(id string) string {
 }
 
 func (l *Launcher) checkToken(rec Record, token string) bool {
+	if rec.Finish != nil {
+		return false
+	}
 	sum := sha256.Sum256([]byte(token))
 	return subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(rec.TokenHash)) == 1
 }

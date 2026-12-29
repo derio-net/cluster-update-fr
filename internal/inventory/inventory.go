@@ -38,6 +38,7 @@ type Dependency struct {
 	Unknown           bool   // the live source was unreachable
 	Note              string
 	Path, PathReason  string
+	Rollout           bool
 	Vulns             []live.Vuln
 	VulnCounts        map[string]int
 }
@@ -145,7 +146,8 @@ func (b *builder) add(d Dependency) {
 	if d.Kind == KindOmni {
 		d.Path, d.PathReason = frankrepo.PathOperatorRunbook, "Omni is upgraded by the operator from the laptop"
 	}
-	if b.isRollouts(d.Cluster, d.Service) && d.Path != frankrepo.PathSession && d.Kind != KindOmni {
+	d.Rollout = b.isRollouts(d.Cluster, d.Service)
+	if d.Rollout && d.Path != frankrepo.PathSession && d.Kind != KindOmni {
 		d.Path, d.PathReason = frankrepo.PathSession, "Argo Rollouts app: promote/abort is decided in a session"
 	}
 	b.inv.Deps = append(b.inv.Deps, d)

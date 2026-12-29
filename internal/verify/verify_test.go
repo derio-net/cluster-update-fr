@@ -14,8 +14,45 @@ import (
 
 func check(kind, target string, status int, body string) frankrepo.Check {
 	c := frankrepo.Check{Kind: kind, Target: target}
-	c.Expect.Status, c.Expect.Body = status, body
+	if status != 0 {
+		c.Expect.Status = frankrepo.StatusCodes{status}
+	}
+	c.Expect.Body = body
 	return c
+}
+
+func TestSmokeEvidenceMatchesFrankDeclarations(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Strict-Transport-Security", "max-age=60")
+		w.WriteHeader(204)
+	}))
+	defer srv.Close()
+	runner := Runner{HTTP: srv.Client()}
+	c := check("http", srv.URL, 200, "")
+	c.Expect.Status = append(c.Expect.Status, 204)
+	c.Expect.Headers = map[string]string{"strict-transport-security": `max-age=\d+`}
+	run := func(cluster string) CheckResult {
+		return runner.Run(context.Background(), frankrepo.Smoke{App: "probe", Cluster: cluster, Checks: []frankrepo.Check{c}}).Checks[0]
+	}
+	if got := run("frank"); got.Status != CheckPassed {
+		t.Fatalf("allowed response: %+v", got)
+	}
+	if got := run("hop"); got.Status != CheckUnavailable {
+		t.Fatalf("ran a Hop-local check from Frank: %+v", got)
+	}
+	c.Expect.Headers["missing"] = "required"
+	if got := run("frank"); got.Status != CheckFailed {
+		t.Fatalf("missing header accepted: %+v", got)
+	}
+	c.Expect.Headers = nil
+	c.Expect.JSONMinKeys = 1
+	if got := run("frank"); got.Status != CheckFailed {
+		t.Fatalf("empty JSON response accepted: %+v", got)
+	}
+	c.Auth = map[string]any{"basic_secret": "required"}
+	if got := run("frank"); got.Status != CheckUnavailable {
+		t.Fatalf("credential-dependent check downgraded: %+v", got)
+	}
 }
 
 func TestSmokeRunner(t *testing.T) {
@@ -154,6 +191,16 @@ func TestOSOutcome(t *testing.T) {
 		return s
 	}
 	pass := []SmokeResult{{App: "a", Checks: []CheckResult{{Status: CheckPassed}}}}
+	for _, partial := range []frankrepo.ClusterVersions{{Talos: decl.Talos}, {Kubernetes: decl.Kubernetes}, {}} {
+		if o := OS(partial, nodes("1.13.4"), pass); o.To != OutcomeWaiting {
+			t.Errorf("incomplete versions: %+v", o)
+		}
+	}
+	for _, partial := range [][]SmokeResult{nil, {{}}, {{Checks: []CheckResult{{Status: CheckSkipped}}}}, {pass[0], {}}, {{Checks: []CheckResult{{Status: CheckPassed}, {Status: CheckUnavailable}}}}} {
+		if o := OS(decl, nodes("1.13.4"), partial); o.To != OutcomeWaiting {
+			t.Errorf("incomplete smoke: %+v", o)
+		}
+	}
 	if o := OS(decl, nodes("1.13.4", "1.13.4"), pass); o.To != OutcomeVerified {
 		t.Errorf("all upgraded: %+v", o)
 	}

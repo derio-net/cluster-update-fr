@@ -14,12 +14,15 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/derio-net/cluster-update-fr/internal/alarm"
 	"github.com/derio-net/cluster-update-fr/internal/cidiag"
 	"github.com/derio-net/cluster-update-fr/internal/config"
 	"github.com/derio-net/cluster-update-fr/internal/engine"
 	"github.com/derio-net/cluster-update-fr/internal/forge"
 	"github.com/derio-net/cluster-update-fr/internal/frankrepo"
+	"github.com/derio-net/cluster-update-fr/internal/inventory"
 	"github.com/derio-net/cluster-update-fr/internal/kube"
+	"github.com/derio-net/cluster-update-fr/internal/live"
 	"github.com/derio-net/cluster-update-fr/internal/session"
 	"github.com/derio-net/cluster-update-fr/internal/store"
 	"github.com/derio-net/cluster-update-fr/internal/trust"
@@ -915,6 +918,111 @@ func TestUpdateTypeComesFromTheDiffNotTheBody(t *testing.T) {
 	}
 }
 
+func TestConcurrentCIRecoverySharesOneReservation(t *testing.T) {
+	now := t0
+	a, _, _, _ := newApp(t, &now, false)
+	ctx := context.Background()
+	items := []engine.Item{{ID: "pr-7", PR: forge.PR{Number: 7, HeadSHA: "head"}, Path: frankrepo.PathAutoMerge, CI: cidiag.Failed}}
+	auto, manual := a.eng(frankrepo.Policy{}), a.eng(frankrepo.Policy{})
+	diagnose := func(context.Context, forge.PR) cidiag.Diagnosis { return cidiag.Diagnosis{Cause: cidiag.RanFailed} }
+	auto.Diagnose, manual.Diagnose = diagnose, diagnose
+	started, release := make(chan struct{}), make(chan struct{})
+	auto.Act = func(context.Context, forge.PR, cidiag.Diagnosis) (cidiag.Action, error) {
+		close(started)
+		<-release
+		return cidiag.Action{}, errors.New("dispatch failed")
+	}
+	calls := 0
+	manual.Act = func(context.Context, forge.PR, cidiag.Diagnosis) (cidiag.Action, error) {
+		calls++
+		return cidiag.Action{Kind: cidiag.ActionRebase}, nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- auto.Tick(ctx, items) }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("no automatic retry: %v", err)
+	}
+	err := manual.RetryCI(ctx, items, "pr-7", "operator")
+	close(release)
+	if tickErr := <-done; tickErr != nil || !errors.Is(err, engine.ErrRetryExhausted) || calls != 0 {
+		t.Fatalf("concurrent dispatch %v, %v, calls=%d", tickErr, err, calls)
+	}
+	if err := manual.RetryCI(ctx, items, "pr-7", "operator"); err != nil || calls != 1 {
+		t.Fatalf("failed action did not return budget: %v, calls=%d", err, calls)
+	}
+	if err := manual.RetryCI(ctx, items, "pr-7", "operator"); !errors.Is(err, engine.ErrRetryExhausted) || calls != 1 {
+		t.Fatalf("spent the budget twice: %v, calls=%d", err, calls)
+	}
+}
+
+func TestIncompleteObservationsCannotRetireAlarms(t *testing.T) {
+	now := t0
+	a, _, _, _ := newApp(t, &now, false)
+	ctx := context.Background()
+	for _, cluster := range []string{"frank", "hop"} {
+		inv := &inventory.Inventory{Deps: []inventory.Dependency{{ID: cluster + "/image", Cluster: cluster, Vulns: []live.Vuln{{ID: "CVE-1", Severity: "CRITICAL"}}}}}
+		snap := &live.Snapshot{}
+		a.alarms(ctx, inv, snap, snap, true, &View{})
+		inv.Deps = nil
+		for _, missing := range []string{"applications", "pods", "reports"} {
+			snap.Errors = map[string]string{missing: "unreadable"}
+			if missing == "reports" {
+				snap.Errors["vulnerabilityreports"] = "unreadable"
+			}
+			for range alarm.ResolveAfter {
+				var v View
+				a.alarms(ctx, inv, snap, snap, missing != "reports", &v)
+				if len(v.Alarms) != 1 || v.Alarms[0].Missed != 0 {
+					t.Fatalf("%s without %s: %+v", cluster, missing, v.Alarms)
+				}
+			}
+		}
+		snap.Errors = nil
+		for i := range alarm.ResolveAfter {
+			var v View
+			a.alarms(ctx, inv, snap, snap, true, &v)
+			if (len(v.Alarms) == 0) != (i == alarm.ResolveAfter-1) {
+				t.Fatalf("clean observation %d: %+v", i, v.Alarms)
+			}
+		}
+	}
+}
+
+func TestForwardOSNeedsTargetRevisionAndCompleteClusterSmoke(t *testing.T) {
+	now := t0
+	a, _, _, _ := newApp(t, &now, false)
+	ctx := context.Background()
+	d, err := frankrepo.Load(ctx, a.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := &live.Snapshot{Nodes: []live.Node{{Ready: true, Talos: d.Frank.Talos, Kubelet: d.Frank.Kubernetes}}}
+	u := store.Update{ID: "step", Kind: "talos", Cluster: "frank", To: d.Frank.Talos}
+	a.Store.Track(u)
+	a.Store.Record(engine.Event{Item: u.ID, Action: "merged", SHA: "merge", At: now})
+	v := &View{declOK: true, DeclRevision: "other"}
+	check := func(want store.State) {
+		t.Helper()
+		a.verify(ctx, d, snap, nil, v)
+		if got, _ := a.Store.Get(u.ID); got.State != want {
+			t.Fatalf("want %s, got %+v", want, got)
+		}
+	}
+	a.Ancestry = containsNone{}
+	check(store.Merged)
+	v.DeclRevision = "merge"
+	d.Frank.Talos, snap.Nodes[0].Talos = "1.11.0", "1.11.0"
+	check(store.Merged)
+	d.Frank.Talos, snap.Nodes[0].Talos = u.To, u.To
+	d.Errors["smoke/frank/missing.yaml"] = "unreadable"
+	check(store.Merged)
+	delete(d.Errors, "smoke/frank/missing.yaml")
+	d.Errors["smoke/hop/other.yaml"] = "unreadable"
+	check(store.Verified)
+}
+
 type containsAll struct{}
 
 func (containsAll) Contains(context.Context, string, string) (bool, error) { return true, nil }
@@ -932,7 +1040,7 @@ func TestOSRevertVerificationFailsClosed(t *testing.T) {
 	good := frankrepo.ClusterVersions{Talos: "1.12.6", Kubernetes: "1.35.3"}
 	ok := &View{declOK: true, DeclRevision: "main-sha"}
 	a.Ancestry = containsAll{}
-	if why := a.osRevertDeclared(context.Background(), good, u, ok); why != "" {
+	if why := a.osDeclared(context.Background(), good, u, ok); why != "" {
 		t.Fatalf("trustworthy declarations refused: %s", why)
 	}
 	for name, c := range map[string]struct {
@@ -948,7 +1056,7 @@ func TestOSRevertVerificationFailsClosed(t *testing.T) {
 		"no way to check the ancestry": {good, ok, nil},
 	} {
 		a.Ancestry = c.anc
-		if why := a.osRevertDeclared(context.Background(), c.cv, u, c.v); why == "" {
+		if why := a.osDeclared(context.Background(), c.cv, u, c.v); why == "" {
 			t.Errorf("%s: accepted", name)
 		}
 	}

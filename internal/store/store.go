@@ -142,12 +142,14 @@ type data struct {
 
 // Store is safe for concurrent use.
 type Store struct {
-	mu      sync.Mutex
-	path    string
-	now     func() time.Time
-	d       data
-	lock    *os.File
-	Warning string // set when the state file was unreadable at Open
+	saveMu   sync.Mutex      // serialize snapshots through rename, without blocking mutations on disk I/O
+	retrying map[string]bool // in-flight CI actions, protected by mu
+	mu       sync.Mutex
+	path     string
+	now      func() time.Time
+	d        data
+	lock     *os.File
+	Warning  string // set when the state file was unreadable at Open
 }
 
 // maxHistory bounds the history kept in the file.
@@ -244,6 +246,8 @@ func (s *Store) fill() {
 
 // Save writes the state atomically.
 func (s *Store) Save() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	s.mu.Lock()
 	b, err := json.MarshalIndent(s.d, "", " ")
 	s.mu.Unlock()
@@ -266,8 +270,6 @@ func (s *Store) Save() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return os.Rename(tmp, s.path)
 }
 
@@ -532,6 +534,27 @@ func (s *Store) Retries(id string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.d.Retries[id]
+}
+
+// ReserveRetry admits one dispatcher across all scans and button clicks.
+func (s *Store) ReserveRetry(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.d.Retries[id] != 0 || s.retrying[id] {
+		return false
+	}
+	if s.retrying == nil {
+		s.retrying = make(map[string]bool)
+	}
+	s.retrying[id] = true
+	return true
+}
+
+// ReleaseRetry releases the reservation; only a successful dispatch spends it.
+func (s *Store) ReleaseRetry(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.retrying, id)
 }
 
 // AddRetry implements engine.Ledger. The first one records WHEN the retry

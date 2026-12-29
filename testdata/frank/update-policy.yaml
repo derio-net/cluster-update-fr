@@ -20,24 +20,34 @@ defaults:
   major: session
   digest: batch-approve
 rules:
-  - match: {app: paperclip-db}
+  - match: {app: frank/authentik}
+    path: session
+    reason: 'stateful: owns persistent data; a Longhorn snapshot is taken inside the session before the upgrade'
+  - match: {app: frank/paperclip-db}
     path: session
     reason: stateful — snapshot before merge
-  - match: {app: litellm}
+  - match: {app: frank/litellm}
     path: session
     reason: Argo Rollouts canary
   - match: {dep: omni}
     path: operator-runbook
     reason: run from the laptop
-  - match: {dep: talos}
+  - match: {dep: talos:frank}
     path: session
     reason: OS step
-  - match: {dep: kubernetes}
+  - match: {dep: talos:hop}
+    path: session
+    reason: OS step
+  - match: {dep: kubernetes:frank}
+    path: session
+    reason: OS step
+  - match: {dep: kubernetes:hop}
     path: session
     reason: OS step
   - match: {image: "ghcr.io/derio-net/*"}
     path: batch-approve
     reason: own images
-  - match: {chart: cilium}
+  - match: {app: frank/cilium}
+    update: [minor, major]
     path: session
     reason: CNI minors
