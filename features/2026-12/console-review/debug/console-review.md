@@ -30,3 +30,8 @@ Trace the policy and evidence through Load, Build, verify and alarms; inspect lo
 ### 9ec1f9667a4d · root-cause · The console acts without preserving the authoritative input
 
 Flat and unqualified parsing skipped real rules and smoke. OS and alarm gates accepted partial observations. Saves shared one temporary path, retries had no reservation, merges trusted cached holds, and writes ignored FrankRef. Cleanup deleted evidence before saving completion and the reset path skipped the default clock.
+
+<!-- fr:journal kind=finding scope=debug id=3e906b885401 created=2026-12-29T09:41:43+00:00 state=fixed -->
+### 3e906b885401 · finding [fixed] · R1–R10: policy, verification, persistence and dispatch
+
+cb9cef7728: FrankPolicyContract and FrankRenovatePolicyAndCountdown cover policy, qualified smoke and OS routing. ForwardOSNeedsTargetRevisionAndCompleteClusterSmoke and the verifier cover evidence. ConcurrentUse, StrandedSessionPodsAfterResetAlarmOnceThenEnd and FinishSurvivesAsynchronousDeletionAndRestart cover persistence. IncompleteObservationsCannotRetireAlarms, HoldAfterScanBlocksEveryMergeRoute, ConcurrentCIRecoverySharesOneReservation and ConfiguredBatchAndRevertBase cover authoritative decisions. go test -race -count=1 passed for all 11 affected packages against Frank a49c566d (73 Frank and 12 Hop smoke declarations).
