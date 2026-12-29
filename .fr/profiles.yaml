@@ -1,0 +1,12 @@
+schema_version: 3
+profiles:
+  dev:
+    purpose: 'Go development: make test, make vet, make build'
+    secrets: []
+default: dev
+forge:
+  type: github
+ci:
+  type: github-actions
+tracking:
+  type: github
