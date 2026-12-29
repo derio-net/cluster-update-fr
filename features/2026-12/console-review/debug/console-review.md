@@ -20,3 +20,8 @@ Devcontainer, automated checks and independent Opus review only. No cluster cred
 ### d76e3e056d69 · repro · Reproduce with Frank declarations, degraded reads and overlapping actions
 
 Use frank@a49c566d app facts, policy and both smoke trees. Compare a Cilium patch and minor; evaluate ready nodes with no smoke or declarations. Drop application reads for three scans, overlap Save and RetryCI, hold an already-built item, set a non-main ref, reset the session ledger with no injected clock, and leave the pod present after DELETE.
+
+<!-- fr:journal kind=hypothesis scope=debug id=351829a74b87 created=2026-12-29T09:35:59+00:00 -->
+### 351829a74b87 · hypothesis · Stale or incomplete state drives each failing decision
+
+Trace the policy and evidence through Load, Build, verify and alarms; inspect lock coverage up to rename, retry dispatch, hold decision and UID cleanup. Compare reads and writes with the configured repository ref.
