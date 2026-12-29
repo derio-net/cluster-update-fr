@@ -10,3 +10,8 @@ Frank declares cluster-qualified selectors and nested smoke directories. Flat fi
 ### 8b9824e03b06 · discovery · Root cause: mismatched declarations and stale observations
 
 Policy and smoke ingestion dropped selector, cluster or revision information. Verification and alarm retirement treated missing evidence as success. Actions relied on snapshots rather than reservations or write-ahead state. A nil clock and hard-coded ref bypassed existing defaults.
+
+<!-- fr:journal kind=discovery scope=debug id=23aaeac7590d created=2026-12-29T09:30:36+00:00 -->
+### 23aaeac7590d · discovery · Delivery boundary
+
+Devcontainer, automated checks and independent Opus review only. No cluster credentials, rollout, activation or release.
